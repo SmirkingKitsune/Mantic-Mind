@@ -468,6 +468,10 @@ bool test_control_api_external_token_gate() {
         auto expect_error = [&](const mm::HttpResponse& resp,
                                 int expected_status,
                                 const std::string& expected_text) {
+            std::cerr << "[diag] expect_error: actual_status=" << resp.status
+                      << " expected_status=" << expected_status
+                      << " want_text=\"" << expected_text << "\""
+                      << " actual_body=\"" << resp.body << "\"\n";
             RECORD(resp.status == expected_status);
             RECORD(resp.body.find(expected_text) != std::string::npos);
         };
@@ -519,6 +523,10 @@ bool test_control_api_external_token_gate() {
                 },
                 &attempt.status,
                 &attempt.body);
+            std::cerr << "[diag] stream_chat token=\"" << token << "\" ok=" << attempt.ok
+                      << " actual_status=" << attempt.status
+                      << " events=" << attempt.events.size()
+                      << " actual_body=\"" << attempt.body << "\"\n";
             return attempt;
         };
 
