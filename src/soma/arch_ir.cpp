@@ -573,15 +573,25 @@ Status adapt_hf_config(std::string_view text, ArchIr& out) {
         //
         // Kimi-K3 prefixes the tower's dimensions inside `vision_config`;
         // MiniMax-M3 states them plainly, because its `vision_config` is a whole
-        // nested config object of its own rather than a flat block. Reading only
-        // the prefixed form left the second family reporting a 0-layer,
+        // nested config object of its own rather than a flat block; Qwen3.5 uses
+        // `depth` for the layer count and `image_token_id` for the placeholder.
+        // Reading only one spelling left another family reporting a 0-layer,
         // 0-wide tower — which validates, plans, and tells the operator the
         // model is text-only when it is not. That is the one thing
         // `ModalitySpec` exists to prevent.
+        //
+        // The spellings are tried in the order the families were added, so no
+        // checkpoint already described here changes its arch_hash: MiniMax and
+        // Kimi still resolve on the earlier keys, and the `depth`/`image_token_id`
+        // fallbacks only fire for a wrapper that would otherwise read 0.
         mm.media_placeholder_token_id = get_or<std::uint32_t>(
-            j, "media_placeholder_token_id", get_or<std::uint32_t>(j, "image_token_index", 0));
+            j, "media_placeholder_token_id",
+            get_or<std::uint32_t>(j, "image_token_index",
+                                  get_or<std::uint32_t>(j, "image_token_id", 0)));
         mm.vision_layers = get_or<std::uint32_t>(
-            *it, "vt_num_hidden_layers", get_or<std::uint32_t>(*it, "num_hidden_layers", 0));
+            *it, "vt_num_hidden_layers",
+            get_or<std::uint32_t>(*it, "num_hidden_layers",
+                                  get_or<std::uint32_t>(*it, "depth", 0)));
         mm.vision_hidden = get_or<std::uint32_t>(
             *it, "vt_hidden_size", get_or<std::uint32_t>(*it, "hidden_size", 0));
         mm.vision_patch_size = get_or<std::uint32_t>(*it, "patch_size", 0);

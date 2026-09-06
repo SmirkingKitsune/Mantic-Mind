@@ -194,6 +194,19 @@ if(Python3_Interpreter_FOUND)
                      "${CMAKE_SOURCE_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}/minimax_dialect_tmp")
 
+    # Qwen3.5's vision checkpoints nest the text stack at `model.language_model.*`
+    # and carry a `model.visual.*` tower; convert.py's qwen3_5_moe dialect
+    # reconciles that to the flat names the loader binds. The real vision repos
+    # run to tens of gigabytes, so this manufactures the input: it rewrites the
+    # committed flat fixture INTO the wrapper dialect, converts both, and asserts
+    # the two containers are byte-identical. Skips itself when numpy/safetensors
+    # are absent.
+    add_test(NAME mm_qwen3_5_dialect
+             COMMAND "${MM_ADMISSION_PY}"
+                     "${CMAKE_SOURCE_DIR}/tools/ci/check_qwen3_5_dialect.py"
+                     "${CMAKE_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}/qwen3_5_dialect_tmp")
+
     # A blockwise-fp8 upload must convert to the same container as its bf16 twin.
     # GLM-5.3 is the case: the same base model as GLM-5.2, published fp8-first,
     # so the alternative to dequantizing was fetching the 1.5 TB twin of a 756 GB
@@ -217,6 +230,6 @@ if(Python3_Interpreter_FOUND)
     # exits 0 and reads as Passed, which is how mm_fused_experts ran nothing for
     # its whole existence while showing green.
     set_tests_properties(mm_fused_experts mm_verify_payload mm_minimax_dialect
-                         mm_fp8_source mm_vllm_ray_smoke PROPERTIES
+                         mm_qwen3_5_dialect mm_fp8_source mm_vllm_ray_smoke PROPERTIES
                          SKIP_RETURN_CODE 77)
 endif()

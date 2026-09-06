@@ -375,6 +375,56 @@ int main() {
     }
     CHECK(h_base != h_split && h_base != h_rot && h_base != h_gate && h_base != h_heads);
 
+    // ── the vision wrapper: described as vision+text, text stack intact ──────
+    //
+    // The vision checkpoints (Qwen3.5-35B-A3B and friends) nest this exact stack
+    // under `text_config` and add a `vision_config` tower. The adapter must hoist
+    // into the text stack — resolving the same GqaGdn family — while recording
+    // that the checkpoint accepts images, so the plan states which half it serves
+    // rather than answering about an image it never received. Dims are the real
+    // spellings from a 35B-A3B config: `depth`/`hidden_size` in vision_config,
+    // `image_token_id` at the top.
+    {
+        const char* kWrapper = R"json({
+          "architectures":["Qwen3_5MoeForConditionalGeneration"],
+          "model_type":"qwen3_5_moe","image_token_id":248056,
+          "vision_config":{"model_type":"qwen3_5_moe","depth":27,"hidden_size":1152,"patch_size":16},
+          "text_config":{
+            "model_type":"qwen3_5_moe_text","attn_output_gate":true,
+            "head_dim":256,"hidden_act":"silu","hidden_size":8192,
+            "full_attention_interval":4,"linear_conv_kernel_dim":4,
+            "linear_key_head_dim":128,"linear_num_key_heads":16,
+            "linear_num_value_heads":128,"linear_value_head_dim":128,
+            "max_position_embeddings":262144,"moe_intermediate_size":2048,
+            "num_attention_heads":64,"num_experts":512,"num_experts_per_tok":10,
+            "num_hidden_layers":92,"num_key_value_heads":4,
+            "partial_rotary_factor":0.25,"rms_norm_eps":1e-06,
+            "rope_parameters":{"partial_rotary_factor":0.25,"rope_theta":10000000,"rope_type":"default"},
+            "shared_expert_intermediate_size":2048,"tie_word_embeddings":false,
+            "vocab_size":248320
+          }
+        })json";
+        soma::ArchIr w;
+        CHECK(soma::adapt_hf_config(kWrapper, w).ok());
+        // Accepts images — recorded, not silently dropped.
+        CHECK(w.modality.modality == soma::Modality::VisionText);
+        CHECK(w.modality.vision_layers == 27);   // `depth`, the Qwen spelling
+        CHECK(w.modality.vision_hidden == 1152); // `hidden_size`
+        CHECK(w.modality.vision_patch_size == 16);
+        CHECK(w.modality.media_placeholder_token_id == 248056); // `image_token_id`
+        // …and the text half is the same family, fully resolved and servable.
+        CHECK(w.attention.family == soma::AttentionFamily::GqaGdn);
+        CHECK(w.topology.n_layers == kLayers);
+        CHECK(w.attention.gdn.n_full_layers() == kFull);
+        CHECK(w.attention.fused_output_gate);
+        CHECK(w.ffn.shared_expert_gate);
+        CHECK(w.rms_norm_scale == soma::RmsNormScale::OnePlusWeight);
+        soma::PlanDocument wplan;
+        CHECK(soma::compute_plan(w, budget, wplan).ok());
+        CHECK(wplan.arch_supported);
+        CHECK(wplan.attention_family == std::string("gqa+gdn"));
+    }
+
     std::cout << "qwen3_5_moe_plan: OK (" << kFull << " full / " << kLinear << " linear, state "
               << at0 << " B, 262144 ctx " << at_max << " B, expert " << plan.expert_bytes
               << " B)\n";

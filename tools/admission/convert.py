@@ -203,6 +203,30 @@ SOURCE_DIALECTS = {
         # Mixtral's expert spelling, on a model that is not Mixtral.
         "experts": {"gate": "w1.weight", "up": "w3.weight", "down": "w2.weight"},
     },
+    "qwen3_5_moe": {
+        # The vision variant of the family Soma already serves text-only. The
+        # text stack is BYTE-FOR-BYTE the flat `qwen3_5_moe_text` checkpoint —
+        # every suffix (`linear_attn.*`, `self_attn.*`, `mlp.experts.gate_up_proj`,
+        # `mlp.shared_expert.*`, `mlp.shared_expert_gate.weight`) is spelled
+        # exactly as the loader binds it. So this dialect is ONLY a nesting and a
+        # drop; there is no suffix map, no block rename, no expert respelling.
+        #
+        # The nesting is an INFIX, not a front prefix. The decoder sits at
+        # `model.language_model.*` — inside the `model.` root, not before it — and
+        # `lm_head.weight` stays top-level. MiniMax's front `prefix` cannot say
+        # that, which is why `rewrite` states both sides: source
+        # `model.language_model.` is Soma's `model.`.
+        "rewrite": ("model.language_model.", "model."),
+        # The vision tower and nothing else. Named by module prefix so a tower
+        # that grows a new module kind lands in `unclaimed` and refuses rather
+        # than disappearing. The MTP head (`mtp.*`) is dropped separately, by the
+        # top-level-prefix rule in is_ignored() — it is not vision.
+        "drop": ("model.visual.",),
+        # moe_block, shared_block and the expert spelling are all the family
+        # defaults (`mlp`, `mlp.shared_expert`, gate_proj/up_proj/down_proj), so
+        # they are omitted — main() resolves them from model_type, which is
+        # `qwen3_5_moe` here and already handled there.
+    },
 }
 
 # ── blockwise fp8 source checkpoints ─────────────────────────────────────────
@@ -315,13 +339,51 @@ def dialect_for(model_type: str | None) -> dict:
     return SOURCE_DIALECTS.get(model_type or "", {})
 
 
+def _rewrite(dialect: dict) -> tuple[str, str]:
+    """`(source_leading, soma_leading)` — the leading-substring rewrite.
+
+    Two multimodal wrappers nest their language model two different ways, and both
+    are a single leading rewrite:
+
+      * MiniMax-M3 nests the WHOLE stack under `language_model.`, so `lm_head`,
+        `model.layers.*` and `model.embed_tokens` all lose that one front
+        segment. That is `("language_model.", "")`, which is what `prefix` has
+        always meant.
+      * Qwen3.5 nests only the decoder, as `model.language_model.*`, INSIDE the
+        `model.` root — while `lm_head.weight` stays top-level. That is
+        `("model.language_model.", "model.")`.
+
+    A front `prefix` cannot express the second (its segment is not at the front),
+    so `rewrite` states both sides. One implementation serves both rather than a
+    fork; `prefix` is kept as the spelling for the front case because it reads
+    clearly and every dialect that predates this uses it.
+    """
+    rw = dialect.get("rewrite")
+    if rw:
+        return rw[0], rw[1]
+    return dialect.get("prefix", ""), ""
+
+
+def src_model_root(dialect: dict) -> str:
+    """Source-side rendering of Soma's canonical `model.` root.
+
+    What the expert reader and the shared-expert claim prepend before
+    `layers.<N>.`. `language_model.model.` for MiniMax, `model.language_model.`
+    for Qwen3.5, plain `model.` with no dialect.
+    """
+    src_pfx, dst_pfx = _rewrite(dialect)
+    if dst_pfx == "":
+        return src_pfx + "model."
+    return src_pfx + "model."[len(dst_pfx):] if "model.".startswith(dst_pfx) else "model."
+
+
 def to_soma_name(name: str, dialect: dict) -> str:
     """SOURCE tensor name -> the name Soma's loader binds."""
     if not dialect:
         return name
-    prefix = dialect.get("prefix", "")
-    if prefix and name.startswith(prefix):
-        name = name[len(prefix):]
+    src_pfx, dst_pfx = _rewrite(dialect)
+    if src_pfx and name.startswith(src_pfx):
+        name = dst_pfx + name[len(src_pfx):]
     m = _LAYER_RE.match(name)
     if m is None:
         return name
@@ -342,21 +404,28 @@ def to_source_name(name: str, dialect: dict) -> str:
     """The inverse, for building the list of names to ask the shards for."""
     if not dialect:
         return name
+    src_pfx, dst_pfx = _rewrite(dialect)
     m = _LAYER_RE.match(name)
     if m is None:
-        return dialect.get("prefix", "") + name
-    head, suffix = m.groups()
-    mapped = dialect.get("suffixes", {}).get(suffix)
-    if mapped is None:
-        mapped = suffix
-    return dialect.get("prefix", "") + head + mapped
+        soma = name
+    else:
+        head, suffix = m.groups()
+        soma = head + dialect.get("suffixes", {}).get(suffix, suffix)
+    # Inverse of the leading rewrite: Soma names carry `dst_pfx`, source names
+    # carry `src_pfx`. When `dst_pfx` is empty (the front-prefix case) every name
+    # simply gains the prefix, which is what this did before `rewrite` existed.
+    if dst_pfx == "":
+        return src_pfx + soma
+    if soma.startswith(dst_pfx):
+        return src_pfx + soma[len(dst_pfx):]
+    return soma
 
 
 def align_up(n: int) -> int:
     return (n + ALIGN - 1) & ~(ALIGN - 1)
 
 
-def fused_expert_diagnosis(get, layer: int, moe_block: str, src_prefix: str = "") -> str | None:
+def fused_expert_diagnosis(get, layer: int, moe_block: str, src_root: str = "model.") -> str | None:
     """Is this checkpoint using the FUSED expert layout, rather than missing a tensor?
 
     "missing model.layers.0.mlp.experts.0.gate_proj.weight" sends a reader
@@ -369,9 +438,10 @@ def fused_expert_diagnosis(get, layer: int, moe_block: str, src_prefix: str = ""
     deliberately NOT attempted; see the message it produces.
     """
     # SOURCE names. A dialect that nests the text stack (MiniMax-M3 under
-    # `language_model.`) makes every one of these miss without it, and the
-    # symptom is "no expert tensors" on a checkpoint that has 7296 of them.
-    prefix = f"{src_prefix}model.layers.{layer}.{moe_block}.experts."
+    # `language_model.`, Qwen3.5 under `model.language_model.`) makes every one
+    # of these miss without `src_root`, and the symptom is "no expert tensors" on
+    # a checkpoint that has thousands of them.
+    prefix = f"{src_root}layers.{layer}.{moe_block}.experts."
     fused = [(n, tuple(t.shape))
              for n in (prefix + "gate_up_proj", prefix + "down_proj",
                        prefix + "gate_proj", prefix + "up_proj")
@@ -393,7 +463,7 @@ def fused_expert_diagnosis(get, layer: int, moe_block: str, src_prefix: str = ""
     ])
 
 
-def expert_reader(get, layer: int, moe_block: str, names: dict, src_prefix: str = ""):
+def expert_reader(get, layer: int, moe_block: str, names: dict, src_root: str = "model."):
     """Return `(read(expert, role) -> tensor | None, layout_name)` for one layer.
 
     Two layouts exist in the wild and this reads both.
@@ -420,10 +490,9 @@ def expert_reader(get, layer: int, moe_block: str, names: dict, src_prefix: str 
     Resolved once per layer, not per expert: the fused tensor covers all of them,
     and `get()` copies plus dtype-converts on every call.
     """
-    # SOURCE names. A dialect that nests the text stack (MiniMax-M3 under
-    # `language_model.`) makes every one of these miss without it, and the
-    # symptom is "no expert tensors" on a checkpoint that has 7296 of them.
-    prefix = f"{src_prefix}model.layers.{layer}.{moe_block}.experts."
+    # SOURCE names, rooted at `src_root` so a nested text stack is found. See
+    # fused_expert_diagnosis for why.
+    prefix = f"{src_root}layers.{layer}.{moe_block}.experts."
 
     if get(prefix + "0." + names["gate"]) is not None:
         def read_per_expert(e: int, role: str):
@@ -722,8 +791,10 @@ def main(argv: list[str]) -> int:
         return 3
 
     # SOURCE spellings, which is what `get()` is asked for. `to_soma_name`
-    # rewrites them on the way into the container.
-    src_prefix = dialect.get("prefix", "")
+    # rewrites them on the way into the container. `src_root` is the source-side
+    # form of Soma's `model.` root, which is all the manual expert/shared
+    # constructions below need from the dialect.
+    src_root = src_model_root(dialect)
     moe_block = dialect.get(
         "moe_block", "block_sparse_moe" if model_type == "mixtral" else "mlp")
     # SINGULAR for the Qwen families, plural everywhere else. Mirrors
@@ -911,8 +982,7 @@ def main(argv: list[str]) -> int:
     for layer in range(n_layers):
         claimed += [to_source_name(f"model.layers.{layer}.{suf}", dialect)
                     for suf in DENSE_SUFFIXES]
-        claimed += [src_prefix +
-                    f"model.layers.{layer}.{shared_block}.{s}.weight"
+        claimed += [f"{src_root}layers.{layer}.{shared_block}.{s}.weight"
                     for s in ("gate_proj", "up_proj", "down_proj", "gate_up_proj")]
     claimed_set = set(claimed)
 
@@ -1039,19 +1109,19 @@ def main(argv: list[str]) -> int:
             # Zero-length slots keep the (layer, expert) index arithmetic intact.
             index.extend((shard_idx, shard_off, 0) for _ in range(n_experts))
             continue
-        read, layout = expert_reader(get, layer, moe_block, names, src_prefix)
+        read, layout = expert_reader(get, layer, moe_block, names, src_root)
         if read is None:
             fh.close()
-            fused = fused_expert_diagnosis(get, layer, moe_block, src_prefix)
+            fused = fused_expert_diagnosis(get, layer, moe_block, src_root)
             print(f"  REFUSED  {fused}" if fused else
                   f"  REFUSED  no expert tensors at "
-                  f"{src_prefix}model.layers.{layer}.{moe_block}.experts.*")
+                  f"{src_root}layers.{layer}.{moe_block}.experts.*")
             return 3
         if layer == first_moe_layer:
             print(f"    expert layout: {layout}")
 
         for e in range(n_experts):
-            base = f"{src_prefix}model.layers.{layer}.{moe_block}.experts.{e}."
+            base = f"{src_root}layers.{layer}.{moe_block}.experts.{e}."
             blob = bytearray()
             for role, dt in (("gate", dt_gate), ("up", dt_up), ("down", dt_down)):
                 t = read(e, role)
