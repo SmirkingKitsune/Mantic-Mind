@@ -1,5 +1,9 @@
 # mantic-mind
 
+> **Archive notice.** Active development of Mantic-Mind has ended. The final
+> project snapshot is available at the [`final` tag](https://github.com/SmirkingKitsune/Mantic-Mind/tree/final),
+> which points to commit `eca0acff` on `users-overhaul`.
+
 Distributed LLM inference cluster — two executables that turn any collection of machines into a coordinated AI backend.
 
 - **mantic-mind** — cluster node; spawns and manages `llama-server` inference subprocesses; FTXUI status TUI
