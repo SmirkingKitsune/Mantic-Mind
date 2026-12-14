@@ -1,8 +1,18 @@
 # mantic-mind
 
-> **Archive notice.** Active development of Mantic-Mind has ended. The final
-> project snapshot is available at the [`final` tag](https://github.com/SmirkingKitsune/Mantic-Mind/tree/final),
-> which points to commit `eca0acff` on `users-overhaul`.
+> **Mantic-Mind is archived.** It was split into three repositories, and development continues there:
+>
+> | Repository | What it holds |
+> |---|---|
+> | [Soma](https://github.com/SmirkingKitsune/Soma) | The inference engine for mixture-of-experts models, and the tools that convert checkpoints for it |
+> | [Mantic-Cluster](https://github.com/SmirkingKitsune/Mantic-Cluster) | Nodes, inference engines, model placement, and the operator and OpenAI-compatible APIs |
+> | [Mantic-Session](https://github.com/SmirkingKitsune/Mantic-Session) | Users, conversations, memories and voice, in front of the cluster |
+>
+> Mantic-Cluster and Mantic-Session were private when this was written, so their links may not open.
+>
+> The last version of Mantic-Mind is the [`final` tag](https://github.com/SmirkingKitsune/Mantic-Mind/tree/final),
+> commit `eca0acff`. The rest of this README describes `main`, which is one change behind it:
+> on `main`, conversations and memories still belong to agents instead of users.
 
 Distributed LLM inference cluster — two executables that turn any collection of machines into a coordinated AI backend.
 
